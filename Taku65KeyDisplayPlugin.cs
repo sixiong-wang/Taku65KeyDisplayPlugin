@@ -523,6 +523,7 @@ namespace Taku65KeyDisplayPlugin
         void BuildMenu()
         {
             menu = new ContextMenuStrip();
+            menu.ShowItemToolTips = true;
 
             // 键值静默快捷选项（放在最上面，方便输入密码前快速点）
             var silentHeader = new ToolStripMenuItem("键值静默（输入密码前使用）");
@@ -605,6 +606,27 @@ namespace Taku65KeyDisplayPlugin
             menu.Items.Add(monitorMenu);
             menu.Items.Add(resetPos);
 
+            // 开机自启（默认关闭）
+            var autoMenu = new ToolStripMenuItem("开机自启");
+            var autoOff = new ToolStripMenuItem("关闭（默认）");
+            var autoUser = new ToolStripMenuItem("开机自启（普通权限）");
+            var autoAdmin = new ToolStripMenuItem("以管理员权限开机自启…");
+            autoAdmin.ToolTipText = "需要在 Windows 弹出的管理员确认框中点「是」。\n开机后在以管理员身份运行的窗口里打字，也能显示按键。";
+            autoOff.Click += delegate { SetAutostart(AutoOff); };
+            autoUser.Click += delegate { SetAutostart(AutoUser); };
+            autoAdmin.Click += delegate { SetAutostart(AutoAdmin); };
+            autoMenu.DropDownItems.Add(autoOff);
+            autoMenu.DropDownItems.Add(autoUser);
+            autoMenu.DropDownItems.Add(autoAdmin);
+            autoMenu.DropDownOpening += delegate
+            {
+                int mode = Autostart.GetMode();
+                autoOff.Checked = mode == AutoOff;
+                autoUser.Checked = mode == AutoUser;
+                autoAdmin.Checked = mode == AutoAdmin;
+            };
+            menu.Items.Add(autoMenu);
+
             menu.Items.Add(new ToolStripSeparator());
             var openFolder = new ToolStripMenuItem("打开图标文件夹");
             openFolder.Click += delegate { try { Process.Start("explorer.exe", "\"" + iconDir + "\""); } catch { } };
@@ -663,6 +685,52 @@ namespace Taku65KeyDisplayPlugin
             }
         }
 
+        // ---------- 开机自启 ----------
+        const int AutoOff = 0, AutoUser = 1, AutoAdmin = 2;
+
+        void SetAutostart(int target)
+        {
+            int cur = Autostart.GetMode();
+            if (target == cur) return;
+
+            // 等待管理员确认框期间界面线程会被占住，先暂停键盘监听，避免系统认为钩子超时
+            RemoveHook();
+            string error = null;
+            try
+            {
+                if (target == AutoAdmin)
+                {
+                    error = Autostart.CreateAdminTask(Application.ExecutablePath);
+                    if (error == null) Autostart.SetUserRun(null);
+                }
+                else
+                {
+                    if (cur == AutoAdmin) error = Autostart.DeleteAdminTask();
+                    if (error == null)
+                        Autostart.SetUserRun(target == AutoUser ? Application.ExecutablePath : null);
+                }
+            }
+            catch (Exception ex) { error = ex.Message; }
+            finally
+            {
+                if (!silent) InstallHook();
+            }
+
+            if (error != null)
+            {
+                MessageBox.Show("开机自启设置没有完成：\n" + error, AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (target == AutoAdmin)
+            {
+                MessageBox.Show("已设置为以管理员权限开机自启。\n\n" +
+                    "下次登录 Windows 时程序会自动以管理员权限运行，" +
+                    "在以管理员身份运行的窗口里打字也能显示按键。\n\n" +
+                    "注意：如果移动了程序文件夹，请重新设置一次开机自启。",
+                    AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
         void ShowStatement()
         {
             string text =
@@ -676,7 +744,9 @@ namespace Taku65KeyDisplayPlugin
                 "三、关于安全\n" +
                 "本程序只在屏幕上显示当前按下的键：不记录、不保存、不上传任何按键内容，" +
                 "也不进行任何网络连接，完整源代码随项目公开，可自行审阅。\n" +
-                "使用“键值静默”时，程序会在静默期间完全停止监听键盘。\n\n" +
+                "使用“键值静默”时，程序会在静默期间完全停止监听键盘。\n" +
+                "开机自启默认关闭；开启后只会写入当前用户的启动项，或创建一个同名的登录计划任务，" +
+                "关闭时会一并删除。\n\n" +
                 "四、请注意保护您的密码\n" +
                 "屏幕上显示的按键可能被身边的人或录屏、直播画面看到。" +
                 "输入密码等敏感信息前，请先使用“键值静默”，或暂时退出本程序。";
@@ -933,6 +1003,140 @@ namespace Taku65KeyDisplayPlugin
             }
             catch { }
             return result;
+        }
+    }
+
+    // 开机自启：
+    //  普通模式 —— 写入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run（不需要管理员权限）
+    //  管理员模式 —— 创建一个“登录时以最高权限运行”的计划任务（创建和删除时会弹出 UAC 确认）
+    static class Autostart
+    {
+        const string TaskName = "Taku65KeyDisplayPlugin";
+        const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValueName = "Taku65KeyDisplayPlugin";
+
+        public static int GetMode()
+        {
+            if (TaskExists()) return 2;
+            if (UserRunExists()) return 1;
+            return 0;
+        }
+
+        static bool UserRunExists()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+                    return key != null && key.GetValue(RunValueName) != null;
+            }
+            catch { return false; }
+        }
+
+        // exePath 为 null 表示删除启动项
+        public static void SetUserRun(string exePath)
+        {
+            using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKeyPath))
+            {
+                if (exePath == null) key.DeleteValue(RunValueName, false);
+                else key.SetValue(RunValueName, "\"" + exePath + "\"");
+            }
+        }
+
+        static bool TaskExists()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe", "/query /tn \"" + TaskName + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(5000)) return false;
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        // 返回 null 表示成功，否则返回错误说明
+        public static string CreateAdminTask(string exePath)
+        {
+            string user = Environment.UserDomainName + "\\" + Environment.UserName;
+            string dir = Path.GetDirectoryName(exePath);
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <RegistrationInfo><Description>Taku65KeyDisplayPlugin 开机自启（管理员权限）</Description></RegistrationInfo>\r\n" +
+                "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + X(user) + "</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>\r\n" +
+                "  <Principals><Principal id=\"Author\"><UserId>" + X(user) + "</UserId>" +
+                "<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                "  <Settings>" +
+                "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" +
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
+                "<AllowHardTerminate>true</AllowHardTerminate>" +
+                "<StartWhenAvailable>false</StartWhenAvailable>" +
+                "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>" +
+                "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>" +
+                "<AllowStartOnDemand>true</AllowStartOnDemand>" +
+                "<Enabled>true</Enabled>" +
+                "<Hidden>false</Hidden>" +
+                "<RunOnlyIfIdle>false</RunOnlyIfIdle>" +
+                "<WakeToRun>false</WakeToRun>" +
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" +   // 不限运行时长（默认 3 天后会被结束）
+                "<Priority>7</Priority>" +
+                "</Settings>\r\n" +
+                "  <Actions Context=\"Author\"><Exec><Command>" + X(exePath) + "</Command>" +
+                "<WorkingDirectory>" + X(dir) + "</WorkingDirectory></Exec></Actions>\r\n" +
+                "</Task>\r\n";
+
+            string tmp = Path.Combine(Path.GetTempPath(), "Taku65KeyDisplayPlugin_task.xml");
+            try
+            {
+                File.WriteAllText(tmp, xml, System.Text.Encoding.Unicode);
+                return RunElevated("schtasks.exe", "/create /tn \"" + TaskName + "\" /xml \"" + tmp + "\" /f");
+            }
+            finally
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+
+        public static string DeleteAdminTask()
+        {
+            return RunElevated("schtasks.exe", "/delete /tn \"" + TaskName + "\" /f");
+        }
+
+        static string X(string v)
+        {
+            return System.Security.SecurityElement.Escape(v);
+        }
+
+        // 通过 UAC 以管理员身份运行一个命令；返回 null 表示成功
+        static string RunElevated(string file, string args)
+        {
+            var psi = new ProcessStartInfo(file, args);
+            psi.Verb = "runas";
+            psi.UseShellExecute = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            try
+            {
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return "无法启动 " + file + "。";
+                    p.WaitForExit();
+                    return p.ExitCode == 0 ? null : file + " 返回错误码 " + p.ExitCode + "。";
+                }
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 1223) return "你在管理员确认框中选择了「否」，设置没有改变。";
+                return ex.Message;
+            }
         }
     }
 }
