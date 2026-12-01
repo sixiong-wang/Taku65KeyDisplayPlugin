@@ -1,0 +1,722 @@
+﻿// Taku65KeyDisplayPlugin - 仿 Taku 65 屏幕的桌面按键显示小应用
+// 只在屏幕上显示当前按下的键，不记录、不保存、不联网。
+// 兼容 Windows 自带的 C# 5 编译器 (csc.exe, .NET Framework 4.x)。
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace Taku65KeyDisplayPlugin
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            bool createdNew;
+            using (var mutex = new System.Threading.Mutex(true, "Taku65KeyDisplayPlugin_SingleInstance", out createdNew))
+            {
+                if (!createdNew) return;
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new DisplayForm());
+            }
+        }
+    }
+
+    class DisplayForm : Form
+    {
+        // ---------- 常量 ----------
+        const string AppName = "Taku65KeyDisplayPlugin";
+        const int DisplaySize = 128;   // 固定 128×128，与固件图标原始尺寸一致
+        const int EdgeMargin = 24;     // 默认位置离屏幕右下角的距离
+
+        // ---------- Win32 ----------
+        const int WH_KEYBOARD_LL = 13;
+        const int WM_KEYDOWN = 0x0100;
+        const int WM_SYSKEYDOWN = 0x0104;
+        const int LLKHF_EXTENDED = 0x01;
+        const int WS_EX_TOOLWINDOW = 0x80;
+        const int WS_EX_NOACTIVATE = 0x08000000;
+        const int WS_EX_TOPMOST = 0x8;
+        const int WM_NCLBUTTONDOWN = 0xA1;
+        const int HTCAPTION = 0x2;
+
+        delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")]
+        static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        static extern IntPtr GetModuleHandle(string lpModuleName);
+        [DllImport("user32.dll")]
+        static extern bool ReleaseCapture();
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("winmm.dll")]
+        static extern uint timeBeginPeriod(uint uMilliseconds);
+        [DllImport("winmm.dll")]
+        static extern uint timeEndPeriod(uint uMilliseconds);
+
+        // ---------- 状态 ----------
+        readonly LowLevelKeyboardProc hookProc; // 必须保持引用，防止被 GC 回收
+        IntPtr hookHandle = IntPtr.Zero;
+
+        readonly string baseDir;
+        readonly string iconDir;
+        readonly string settingsPath;
+
+        readonly Dictionary<string, Image> iconCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        Image logo;
+        Image current;
+        bool showingIdle = true;
+
+        // 待机动画：预先解码并缩放好的帧 + 每帧的累计时间点
+        readonly List<Bitmap> gifFrames = new List<Bitmap>();
+        int[] gifFrameEnds;      // 每帧结束时刻（毫秒，累计）
+        int gifTotalMs;
+        int gifFrameIndex = -1;
+        double animBaseMs = 0;   // 上次重新计时时的播放进度
+        readonly Stopwatch gifClock = new Stopwatch();
+        readonly Timer animTimer = new Timer();
+        bool timerPeriodRaised = false;
+
+        int idleSeconds = 5;
+        bool idleAnimation = true;
+        bool topMost = true;
+        double animSpeed = 1.0;
+        Color bgColor = Color.FromArgb(18, 18, 18);
+
+        // 键值静默（密码保护）
+        bool silent = false;
+        DateTime silentUntil;
+        readonly Timer silentTimer = new Timer();
+
+        readonly Timer idleTimer = new Timer();
+        ContextMenuStrip menu;
+        NotifyIcon tray;
+
+        public DisplayForm()
+        {
+            baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            iconDir = Path.Combine(baseDir, "icons");
+            settingsPath = Path.Combine(baseDir, "settings.ini");
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = bgColor;
+            DoubleBuffered = true;
+            Text = AppName;
+
+            LoadSettings();
+            LoadImages();
+
+            ClientSize = new Size(DisplaySize, DisplaySize);
+            MinimumSize = MaximumSize = Size;  // 固定尺寸
+            TopMost = topMost;
+
+            BuildMenu();
+            BuildTray();
+
+            idleTimer.Tick += delegate { idleTimer.Stop(); EnterIdle(); };
+            animTimer.Interval = 5;
+            animTimer.Tick += delegate { AnimTick(); };
+            silentTimer.Interval = 250;
+            silentTimer.Tick += delegate { SilentTick(); };
+
+            hookProc = HookCallback;
+            Load += delegate { InstallHook(); EnterIdle(); };
+            FormClosing += delegate { Cleanup(); };
+
+            MouseDown += OnMouseDownDrag;
+        }
+
+        // 不抢焦点、不出现在 Alt+Tab
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                if (topMost) cp.ExStyle |= WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        // ---------- 图片加载 ----------
+        Image LoadPng(string fileName)
+        {
+            string p = Path.Combine(iconDir, fileName);
+            if (!File.Exists(p)) return null;
+            byte[] bytes = File.ReadAllBytes(p);
+            using (var ms = new MemoryStream(bytes))
+            using (var img = Image.FromStream(ms))
+            {
+                return new Bitmap(img); // 复制一份，避免锁文件
+            }
+        }
+
+        void LoadImages()
+        {
+            if (!Directory.Exists(iconDir))
+            {
+                MessageBox.Show("找不到 icons 文件夹：\n" + iconDir + "\n\n请把 icons 文件夹放在 exe 旁边。",
+                    AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            logo = LoadPng("logo.png");
+            LoadGifFrames(Path.Combine(iconDir, "bkg.gif"));
+        }
+
+        // 把 GIF 的每一帧解码出来并预先缩放到 128×128，播放时不再做任何缩放运算。
+        // 同时读取每帧的真实延迟（GIF 里是 1/100 秒为单位）。
+        void LoadGifFrames(string path)
+        {
+            if (!File.Exists(path)) return;
+            try
+            {
+                using (var ms = new MemoryStream(File.ReadAllBytes(path)))
+                using (var gif = Image.FromStream(ms))
+                {
+                    var dim = new FrameDimension(gif.FrameDimensionsList[0]);
+                    int count = gif.GetFrameCount(dim);
+                    int[] delays = new int[count];
+                    try
+                    {
+                        PropertyItem pi = gif.GetPropertyItem(0x5100); // FrameDelay
+                        for (int i = 0; i < count; i++)
+                        {
+                            int d = BitConverter.ToInt32(pi.Value, i * 4) * 10;
+                            delays[i] = d < 10 ? 20 : d; // 没写延迟的帧按 20ms 处理
+                        }
+                    }
+                    catch
+                    {
+                        for (int i = 0; i < count; i++) delays[i] = 20;
+                    }
+
+                    gifFrameEnds = new int[count];
+                    int acc = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        gif.SelectActiveFrame(dim, i);
+                        var bmp = new Bitmap(DisplaySize, DisplaySize, PixelFormat.Format32bppPArgb);
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.Clear(bgColor);
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(gif, new Rectangle(0, 0, DisplaySize, DisplaySize));
+                        }
+                        gifFrames.Add(bmp);
+                        acc += delays[i];
+                        gifFrameEnds[i] = acc;
+                    }
+                    gifTotalMs = acc;
+                }
+            }
+            catch
+            {
+                gifFrames.Clear();
+                gifFrameEnds = null;
+            }
+        }
+
+        Image GetIcon(string kcName)
+        {
+            Image img;
+            if (iconCache.TryGetValue(kcName, out img)) return img;
+            img = LoadPng(kcName + ".png");
+            iconCache[kcName] = img; // 缺失的也缓存为 null
+            return img;
+        }
+
+        // ---------- 键码映射 (Windows VK -> 固件里的 KC_ 名称) ----------
+        static readonly Dictionary<uint, string> VkMap = BuildVkMap();
+
+        static Dictionary<uint, string> BuildVkMap()
+        {
+            var m = new Dictionary<uint, string>();
+            for (uint c = 0x41; c <= 0x5A; c++) m[c] = "KC_" + (char)c;            // A-Z
+            for (uint c = 0x30; c <= 0x39; c++) m[c] = "KC_" + (char)c;            // 0-9
+            for (uint i = 0; i < 12; i++) m[0x70u + i] = "KC_F" + (i + 1);         // F1-F12
+            for (uint i = 0; i < 10; i++) m[0x60u + i] = "KC_P" + i;               // 小键盘 0-9
+
+            m[0x1B] = "KC_ESC";  m[0x08] = "KC_BSPC"; m[0x09] = "KC_TAB";
+            m[0x0D] = "KC_ENT";  m[0x20] = "KC_SPC";  m[0x14] = "KC_CLCK";
+            m[0xA0] = "KC_LSFT"; m[0xA1] = "KC_RSFT"; m[0x10] = "KC_LSFT";
+            m[0xA2] = "KC_LCTL"; m[0xA3] = "KC_LCTL"; m[0x11] = "KC_LCTL";         // 固件里没有 RCTL 图标
+            m[0xA4] = "KC_LALT"; m[0xA5] = "KC_RALT"; m[0x12] = "KC_LALT";
+            m[0x5B] = "KC_LGUI"; m[0x5C] = "KC_LGUI";
+            m[0x25] = "KC_LEFT"; m[0x26] = "KC_UP";   m[0x27] = "KC_RGHT"; m[0x28] = "KC_DOWN";
+            m[0x2D] = "KC_INS";  m[0x2E] = "KC_DEL";  m[0x24] = "KC_HOME"; m[0x23] = "KC_END";
+            m[0x21] = "KC_PGUP"; m[0x22] = "KC_PGDN";
+            m[0x2C] = "KC_PSCR"; m[0x91] = "KC_SLCK"; m[0x13] = "KC_PAUS"; m[0x90] = "KC_NLCK";
+            m[0x6A] = "KC_PAST"; m[0x6B] = "KC_PPLS"; m[0x6D] = "KC_PMNS";
+            m[0x6E] = "KC_PDOT"; m[0x6F] = "KC_PSLS";
+            m[0xBA] = "KC_SCLN"; m[0xBB] = "KC_EQL";  m[0xBC] = "KC_COMM"; m[0xBD] = "KC_MINS";
+            m[0xBE] = "KC_DOT";  m[0xBF] = "KC_SLSH"; m[0xC0] = "KC_GRV";
+            m[0xDB] = "KC_LBRC"; m[0xDC] = "KC_BSLS"; m[0xDD] = "KC_RBRC"; m[0xDE] = "KC_QUOT";
+            m[0xE2] = "KC_BSLS"; // 部分布局的额外反斜杠键
+            m[0xAD] = "KC_MUTE"; m[0xAE] = "KC_VOLD"; m[0xAF] = "KC_VOLU";
+            m[0xB0] = "KC_MNXT"; m[0xB1] = "KC_MPRV"; m[0xB3] = "KC_MPLY";
+            m[0x5D] = "KC_FN";   // 菜单键 -> 用 FN 图标
+            return m;
+        }
+
+        static string MapKey(uint vk, uint flags)
+        {
+            // 小键盘回车 = 带扩展标志的 VK_RETURN
+            if (vk == 0x0D && (flags & LLKHF_EXTENDED) != 0) return "KC_PENT";
+            string name;
+            return VkMap.TryGetValue(vk, out name) ? name : null;
+        }
+
+        // ---------- 键盘钩子 ----------
+        void InstallHook()
+        {
+            if (hookHandle != IntPtr.Zero) return;
+            using (Process p = Process.GetCurrentProcess())
+            using (ProcessModule mod = p.MainModule)
+            {
+                hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, GetModuleHandle(mod.ModuleName), 0);
+            }
+            if (hookHandle == IntPtr.Zero)
+            {
+                MessageBox.Show("无法安装键盘监听（错误码 " + Marshal.GetLastWin32Error() + "）。",
+                    AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        void RemoveHook()
+        {
+            if (hookHandle != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(hookHandle);
+                hookHandle = IntPtr.Zero;
+            }
+        }
+
+        IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !silent)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                {
+                    var kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                    string name = MapKey(kb.vkCode, kb.flags);
+                    if (name != null)
+                    {
+                        Image img = GetIcon(name);
+                        if (img != null) ShowKey(img);
+                    }
+                }
+            }
+            return CallNextHookEx(hookHandle, nCode, wParam, lParam);
+        }
+
+        // ---------- 显示 ----------
+        void ShowKey(Image img)
+        {
+            StopAnimation();
+            showingIdle = false;
+            current = img;
+            Invalidate();
+            idleTimer.Stop();
+            if (idleSeconds > 0)
+            {
+                idleTimer.Interval = idleSeconds * 1000;
+                idleTimer.Start();
+            }
+        }
+
+        void EnterIdle()
+        {
+            showingIdle = true;
+            current = null;
+            if (idleAnimation && !silent && gifFrames.Count > 0) StartAnimation();
+            else StopAnimation();
+            Invalidate();
+        }
+
+        // ---------- 高精度动画 ----------
+        // 不使用 WinForms 自带的 ImageAnimator：它每 50ms 才换一帧（约 20fps），
+        // 会把这个 20ms/帧（50fps）的 GIF 拖慢 2.5 倍。
+        // 这里按真实流逝时间计算当前应显示的帧，再乘以速度倍率。
+        void StartAnimation()
+        {
+            if (animTimer.Enabled) return;
+            if (!timerPeriodRaised) { timeBeginPeriod(1); timerPeriodRaised = true; }
+            gifFrameIndex = -1;
+            animBaseMs = 0;
+            gifClock.Restart();
+            animTimer.Start();
+            AnimTick();
+        }
+
+        void StopAnimation()
+        {
+            animTimer.Stop();
+            gifClock.Stop();
+            if (timerPeriodRaised) { timeEndPeriod(1); timerPeriodRaised = false; }
+        }
+
+        void AnimTick()
+        {
+            if (gifFrames.Count == 0 || gifTotalMs <= 0) return;
+            int t = (int)CurrentAnimPos();
+            int idx = Array.BinarySearch(gifFrameEnds, t + 1);
+            if (idx < 0) idx = ~idx;
+            if (idx >= gifFrames.Count) idx = gifFrames.Count - 1;
+            if (idx != gifFrameIndex)
+            {
+                gifFrameIndex = idx;
+                Invalidate();
+            }
+        }
+
+        double CurrentAnimPos()
+        {
+            if (gifTotalMs <= 0) return 0;
+            return (animBaseMs + gifClock.Elapsed.TotalMilliseconds * animSpeed) % gifTotalMs;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(bgColor);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            Rectangle r = new Rectangle(0, 0, DisplaySize, DisplaySize);
+
+            if (silent)
+            {
+                DrawSilent(g);
+            }
+            else if (!showingIdle && current != null)
+            {
+                g.DrawImage(current, r);
+            }
+            else if (idleAnimation && gifFrames.Count > 0 && gifFrameIndex >= 0)
+            {
+                g.InterpolationMode = InterpolationMode.NearestNeighbor; // 帧已预缩放，直接 1:1 绘制
+                g.DrawImageUnscaled(gifFrames[gifFrameIndex], 0, 0);
+            }
+            else if (logo != null)
+            {
+                int pad = DisplaySize / 8;
+                g.DrawImage(logo, new Rectangle(pad, pad, DisplaySize - 2 * pad, DisplaySize - 2 * pad));
+            }
+        }
+
+        void DrawSilent(Graphics g)
+        {
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            if (logo != null)
+            {
+                // 半透明 logo 作为背景
+                var cm = new ColorMatrix();
+                cm.Matrix33 = 0.25f;
+                using (var ia = new ImageAttributes())
+                {
+                    ia.SetColorMatrix(cm);
+                    int pad = 20;
+                    g.DrawImage(logo, new Rectangle(pad, pad, DisplaySize - 2 * pad, DisplaySize - 2 * pad),
+                        0, 0, logo.Width, logo.Height, GraphicsUnit.Pixel, ia);
+                }
+            }
+            int remain = Math.Max(0, (int)Math.Ceiling((silentUntil - DateTime.Now).TotalSeconds));
+            string big = remain >= 60 ? (remain / 60) + ":" + (remain % 60).ToString("00") : remain + "s";
+            using (var orange = new SolidBrush(Color.FromArgb(232, 110, 20)))
+            using (var gray = new SolidBrush(Color.FromArgb(200, 200, 200)))
+            using (var fBig = new Font("Segoe UI", 26f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fSmall = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString("静默中", fSmall, gray, new RectangleF(0, 22, DisplaySize, 24), sf);
+                g.DrawString(big, fBig, orange, new RectangleF(0, 46, DisplaySize, 40), sf);
+                g.DrawString("按键不显示", fSmall, gray, new RectangleF(0, 88, DisplaySize, 24), sf);
+            }
+        }
+
+        // ---------- 键值静默（密码保护） ----------
+        // 静默期间直接卸载键盘钩子：程序在这段时间里完全收不到任何按键。
+        void StartSilent(int seconds)
+        {
+            silent = true;
+            silentUntil = DateTime.Now.AddSeconds(seconds);
+            RemoveHook();
+            idleTimer.Stop();
+            StopAnimation();
+            current = null;
+            showingIdle = true;
+            silentTimer.Start();
+            UpdateTrayText();
+            Invalidate();
+        }
+
+        void EndSilent()
+        {
+            silentTimer.Stop();
+            silent = false;
+            InstallHook();
+            UpdateTrayText();
+            EnterIdle();
+        }
+
+        void SilentTick()
+        {
+            if (DateTime.Now >= silentUntil) EndSilent();
+            else { Invalidate(); UpdateTrayText(); }
+        }
+
+        void UpdateTrayText()
+        {
+            if (tray == null) return;
+            if (silent)
+            {
+                int remain = Math.Max(0, (int)Math.Ceiling((silentUntil - DateTime.Now).TotalSeconds));
+                tray.Text = AppName + "（静默中，剩余 " + remain + " 秒）";
+            }
+            else tray.Text = AppName;
+        }
+
+        // ---------- 拖动 ----------
+        void OnMouseDownDrag(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                ReleaseCapture();
+                SendMessage(Handle, WM_NCLBUTTONDOWN, (IntPtr)HTCAPTION, IntPtr.Zero);
+                SaveSettings();
+            }
+        }
+
+        // ---------- 菜单 / 托盘 ----------
+        void BuildMenu()
+        {
+            menu = new ContextMenuStrip();
+
+            // 键值静默快捷选项（放在最上面，方便输入密码前快速点）
+            var silentHeader = new ToolStripMenuItem("键值静默（输入密码前使用）");
+            silentHeader.Enabled = false;
+            menu.Items.Add(silentHeader);
+            var s10 = new ToolStripMenuItem("    静默 10 秒");
+            var s15 = new ToolStripMenuItem("    静默 15 秒");
+            var s60 = new ToolStripMenuItem("    静默 1 分钟");
+            var sEnd = new ToolStripMenuItem("    立即恢复显示");
+            s10.Click += delegate { StartSilent(10); };
+            s15.Click += delegate { StartSilent(15); };
+            s60.Click += delegate { StartSilent(60); };
+            sEnd.Click += delegate { EndSilent(); };
+            menu.Items.Add(s10);
+            menu.Items.Add(s15);
+            menu.Items.Add(s60);
+            menu.Items.Add(sEnd);
+            menu.Items.Add(new ToolStripSeparator());
+
+            var idleMenu = new ToolStripMenuItem("空闲后返回待机画面");
+            foreach (int s in new int[] { 0, 2, 5, 10, 30 })
+            {
+                int sec = s;
+                var item = new ToolStripMenuItem(sec == 0 ? "从不（保持最后一个键）" : sec + " 秒");
+                item.Tag = sec;
+                item.Click += delegate { idleSeconds = sec; SaveSettings(); };
+                idleMenu.DropDownItems.Add(item);
+            }
+            idleMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in idleMenu.DropDownItems)
+                    it.Checked = (int)it.Tag == idleSeconds;
+            };
+            menu.Items.Add(idleMenu);
+
+            var speedMenu = new ToolStripMenuItem("待机动画速度");
+            double[] speeds = new double[] { 1.0, 1.25, 1.5, 2.0 };
+            string[] labels = new string[] { "1.0×（GIF 原始 50fps，约 2.9 秒一轮）", "1.25×", "1.5×", "2.0×" };
+            for (int i = 0; i < speeds.Length; i++)
+            {
+                double sp = speeds[i];
+                var item = new ToolStripMenuItem(labels[i]);
+                item.Tag = sp;
+                item.Click += delegate { SetSpeed(sp); };
+                speedMenu.DropDownItems.Add(item);
+            }
+            speedMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in speedMenu.DropDownItems)
+                    it.Checked = Math.Abs((double)it.Tag - animSpeed) < 0.001;
+            };
+            menu.Items.Add(speedMenu);
+
+            var animItem = new ToolStripMenuItem("待机播放 TAKU 动画");
+            animItem.Click += delegate
+            {
+                idleAnimation = !idleAnimation;
+                if (showingIdle) EnterIdle();
+                SaveSettings();
+            };
+            var topItem = new ToolStripMenuItem("窗口置顶");
+            topItem.Click += delegate { topMost = !topMost; TopMost = topMost; SaveSettings(); };
+            var resetPos = new ToolStripMenuItem("回到右下角");
+            resetPos.Click += delegate { Location = DefaultLocation(); SaveSettings(); };
+            menu.Opening += delegate
+            {
+                animItem.Checked = idleAnimation;
+                topItem.Checked = topMost;
+                sEnd.Enabled = silent;
+            };
+            menu.Items.Add(animItem);
+            menu.Items.Add(topItem);
+            menu.Items.Add(resetPos);
+
+            menu.Items.Add(new ToolStripSeparator());
+            var openFolder = new ToolStripMenuItem("打开图标文件夹");
+            openFolder.Click += delegate { try { Process.Start("explorer.exe", "\"" + iconDir + "\""); } catch { } };
+            menu.Items.Add(openFolder);
+            var about = new ToolStripMenuItem("开发与安全声明…");
+            about.Click += delegate { ShowStatement(); };
+            menu.Items.Add(about);
+            var exitItem = new ToolStripMenuItem("退出");
+            exitItem.Click += delegate { Close(); };
+            menu.Items.Add(exitItem);
+
+            ContextMenuStrip = menu;
+        }
+
+        void SetSpeed(double sp)
+        {
+            // 记住当前播放进度再换速度，画面不会跳帧
+            animBaseMs = CurrentAnimPos();
+            gifClock.Restart();
+            animSpeed = sp;
+            SaveSettings();
+        }
+
+        void ShowStatement()
+        {
+            string text =
+                "开发与安全声明\n\n" +
+                "一、关于设计与版权\n" +
+                "本项目中的键值图标、TAKU 动画与 logo 均提取自 Taku 65 键盘固件，" +
+                "其设计版权归原作者所有。我们尊重原作者的设计与劳动成果。\n\n" +
+                "二、关于项目性质\n" +
+                "本项目完全开源、免费，不以盈利为目的，仅供键盘爱好者学习与交流使用。" +
+                "如原作者认为有任何不妥，请联系我们，我们会及时处理。\n\n" +
+                "三、关于安全\n" +
+                "本程序只在屏幕上显示当前按下的键：不记录、不保存、不上传任何按键内容，" +
+                "也不进行任何网络连接，完整源代码随项目公开，可自行审阅。\n" +
+                "使用“键值静默”时，程序会在静默期间完全停止监听键盘。\n\n" +
+                "四、请注意保护您的密码\n" +
+                "屏幕上显示的按键可能被身边的人或录屏、直播画面看到。" +
+                "输入密码等敏感信息前，请先使用“键值静默”，或暂时退出本程序。";
+            MessageBox.Show(text, AppName + " - 开发与安全声明", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        void BuildTray()
+        {
+            tray = new NotifyIcon();
+            try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { tray.Icon = SystemIcons.Application; }
+            tray.Text = AppName;
+            tray.ContextMenuStrip = menu;
+            tray.Visible = true;
+            tray.DoubleClick += delegate { Show(); TopMost = true; TopMost = topMost; };
+        }
+
+        // ---------- 位置与设置 ----------
+        Point DefaultLocation()
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea; // 不含任务栏
+            return new Point(wa.Right - DisplaySize - EdgeMargin, wa.Bottom - DisplaySize - EdgeMargin);
+        }
+
+        void LoadSettings()
+        {
+            int x = int.MinValue, y = int.MinValue;
+            try
+            {
+                if (File.Exists(settingsPath))
+                {
+                    foreach (string line in File.ReadAllLines(settingsPath))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+                        int n;
+                        double d;
+                        if (k == "idleSeconds" && int.TryParse(v, out n) && n >= 0) idleSeconds = n;
+                        else if (k == "idleAnimation") idleAnimation = v == "1";
+                        else if (k == "topMost") topMost = v == "1";
+                        else if (k == "animSpeed" && double.TryParse(v, System.Globalization.NumberStyles.Float,
+                                 System.Globalization.CultureInfo.InvariantCulture, out d) && d >= 0.25 && d <= 4) animSpeed = d;
+                        else if (k == "x" && int.TryParse(v, out n)) x = n;
+                        else if (k == "y" && int.TryParse(v, out n)) y = n;
+                    }
+                }
+            }
+            catch { }
+
+            Point pos = DefaultLocation(); // 默认右下角
+            if (x != int.MinValue && y != int.MinValue)
+            {
+                Rectangle saved = new Rectangle(x, y, DisplaySize, DisplaySize);
+                foreach (Screen sc in Screen.AllScreens)
+                    if (sc.WorkingArea.Contains(saved)) { pos = saved.Location; break; }
+            }
+            Location = pos;
+        }
+
+        void SaveSettings()
+        {
+            try
+            {
+                File.WriteAllLines(settingsPath, new string[] {
+                    "idleSeconds=" + idleSeconds,
+                    "idleAnimation=" + (idleAnimation ? "1" : "0"),
+                    "topMost=" + (topMost ? "1" : "0"),
+                    "animSpeed=" + animSpeed.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "x=" + Location.X,
+                    "y=" + Location.Y
+                });
+            }
+            catch { }
+        }
+
+        void Cleanup()
+        {
+            SaveSettings();
+            RemoveHook();
+            StopAnimation();
+            silentTimer.Stop();
+            if (tray != null) { tray.Visible = false; tray.Dispose(); }
+        }
+    }
+}
