@@ -50,7 +50,7 @@ Taku65KeyDisplayPlugin 是一个轻量的 Windows 桌面小工具：你在任何
 在本页面右侧点击 **Releases → Download ZIP**，或使用 Git：
 
 ```bash
-git clone <[本仓库地址](https://github.com/sixiong-wang/Taku65KeyDisplayPlugin)>
+git clone https://github.com/sixiong-wang/Taku65KeyDisplayPlugin
 ```
 
 > ⚠️ 下载 ZIP 后请**先完整解压**，再进行下一步。不要直接在压缩包里双击运行。
