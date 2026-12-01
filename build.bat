@@ -18,8 +18,16 @@ if not exist "%CSC%" set "CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.ex
 if not exist "%CSC%" goto nocsc
 echo Compiler: %CSC%
 
-if exist "%APP%.exe" del /f /q "%APP%.exe" >/dev/null 2>&1
+if not exist "%APP%.exe" goto build
+del /f /q "%APP%.exe" >nul 2>&1
+if not exist "%APP%.exe" goto build
+echo %APP%.exe is running. Closing it before rebuilding ...
+taskkill /im "%APP%.exe" /f >nul 2>&1
+ping -n 3 127.0.0.1 >nul
+del /f /q "%APP%.exe" >nul 2>&1
 if exist "%APP%.exe" goto running
+
+:build
 
 echo Building %APP%.exe ...
 "%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /platform:anycpu /out:%APP%.exe /win32icon:app.ico /win32manifest:app.manifest /r:System.Windows.Forms.dll /r:System.Drawing.dll %APP%.cs > "%LOG%" 2>&1
@@ -45,7 +53,7 @@ goto end
 
 :running
 echo.
-echo [ERROR] %APP%.exe is running or locked. Exit it first (tray icon - right click - exit).
+echo [ERROR] %APP%.exe is still locked. Close it in Task Manager, then run build.bat again.
 goto end
 
 :failed

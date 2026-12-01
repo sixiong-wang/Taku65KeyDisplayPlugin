@@ -104,7 +104,7 @@ namespace Taku65KeyDisplayPlugin
         int idleSeconds = 5;
         bool idleAnimation = true;
         bool topMost = true;
-        double animSpeed = 1.0;
+        double animSpeed = 0.75;   // 默认 0.75×
         Color bgColor = Color.FromArgb(18, 18, 18);
 
         // 键值静默（密码保护）
@@ -146,6 +146,7 @@ namespace Taku65KeyDisplayPlugin
             silentTimer.Tick += delegate { SilentTick(); };
 
             hookProc = HookCallback;
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             Load += delegate { InstallHook(); EnterIdle(); };
             FormClosing += delegate { Cleanup(); };
 
@@ -558,8 +559,12 @@ namespace Taku65KeyDisplayPlugin
             menu.Items.Add(idleMenu);
 
             var speedMenu = new ToolStripMenuItem("待机动画速度");
-            double[] speeds = new double[] { 1.0, 1.25, 1.5, 2.0 };
-            string[] labels = new string[] { "1.0×（GIF 原始 50fps，约 2.9 秒一轮）", "1.25×", "1.5×", "2.0×" };
+            double[] speeds = AllowedSpeeds;
+            string[] labels = new string[] {
+                "0.5×（约 5.9 秒一轮）",
+                "0.75×（默认，约 3.9 秒一轮）",
+                "1.0×（GIF 原始 50fps，约 2.9 秒一轮）",
+                "1.5×（约 2.0 秒一轮）" };
             for (int i = 0; i < speeds.Length; i++)
             {
                 double sp = speeds[i];
@@ -584,8 +589,11 @@ namespace Taku65KeyDisplayPlugin
             };
             var topItem = new ToolStripMenuItem("窗口置顶");
             topItem.Click += delegate { topMost = !topMost; TopMost = topMost; SaveSettings(); };
-            var resetPos = new ToolStripMenuItem("回到右下角");
-            resetPos.Click += delegate { Location = DefaultLocation(); SaveSettings(); };
+            var monitorMenu = new ToolStripMenuItem("显示在哪个显示器");
+            monitorMenu.DropDownItems.Add(new ToolStripMenuItem("（读取中…）")); // 占位，打开时再生成
+            monitorMenu.DropDownOpening += delegate { FillMonitorMenu(monitorMenu); };
+            var resetPos = new ToolStripMenuItem("回到当前显示器右下角");
+            resetPos.Click += delegate { MoveToScreen(CurrentScreen()); };
             menu.Opening += delegate
             {
                 animItem.Checked = idleAnimation;
@@ -594,6 +602,7 @@ namespace Taku65KeyDisplayPlugin
             };
             menu.Items.Add(animItem);
             menu.Items.Add(topItem);
+            menu.Items.Add(monitorMenu);
             menu.Items.Add(resetPos);
 
             menu.Items.Add(new ToolStripSeparator());
@@ -610,6 +619,17 @@ namespace Taku65KeyDisplayPlugin
             ContextMenuStrip = menu;
         }
 
+        static readonly double[] AllowedSpeeds = new double[] { 0.5, 0.75, 1.0, 1.5 };
+
+        // 设置文件里如果是旧版本的倍速（如 1.25×、2.0×），换成最接近的可选倍速
+        static double SnapSpeed(double d)
+        {
+            double best = 1.0;
+            foreach (double a in AllowedSpeeds)
+                if (Math.Abs(a - d) < Math.Abs(best - d)) best = a;
+            return best;
+        }
+
         void SetSpeed(double sp)
         {
             // 记住当前播放进度再换速度，画面不会跳帧
@@ -617,6 +637,30 @@ namespace Taku65KeyDisplayPlugin
             gifClock.Restart();
             animSpeed = sp;
             SaveSettings();
+        }
+
+        // 每次打开子菜单时重新列出显示器，这样插拔显示器后也能立即看到
+        void FillMonitorMenu(ToolStripMenuItem parent)
+        {
+            parent.DropDownItems.Clear();
+            Dictionary<string, string> names = MonitorNames.Get();
+            Screen cur = CurrentScreen();
+            Screen[] screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++)
+            {
+                Screen sc = screens[i];
+                string friendly;
+                if (!names.TryGetValue(sc.DeviceName, out friendly) || string.IsNullOrEmpty(friendly))
+                    friendly = "显示器";
+                string label = (i + 1) + ". " + friendly
+                    + "  " + sc.Bounds.Width + "×" + sc.Bounds.Height
+                    + (sc.Primary ? "（主显示器）" : "");
+                var item = new ToolStripMenuItem(label);
+                item.Checked = sc.DeviceName == cur.DeviceName;
+                Screen target = sc;
+                item.Click += delegate { MoveToScreen(target); };
+                parent.DropDownItems.Add(item);
+            }
         }
 
         void ShowStatement()
@@ -651,10 +695,59 @@ namespace Taku65KeyDisplayPlugin
         }
 
         // ---------- 位置与设置 ----------
+        string savedMonitor = null;   // 上次选择的显示器（如 \\.\DISPLAY2）
+
         Point DefaultLocation()
         {
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea; // 不含任务栏
+            return DefaultLocation(Screen.PrimaryScreen);
+        }
+
+        // 指定显示器的右下角（工作区，不含任务栏）
+        Point DefaultLocation(Screen sc)
+        {
+            Rectangle wa = sc.WorkingArea;
             return new Point(wa.Right - DisplaySize - EdgeMargin, wa.Bottom - DisplaySize - EdgeMargin);
+        }
+
+        Screen CurrentScreen()
+        {
+            return Screen.FromRectangle(new Rectangle(Location, new Size(DisplaySize, DisplaySize)));
+        }
+
+        Screen FindScreen(string deviceName)
+        {
+            if (string.IsNullOrEmpty(deviceName)) return null;
+            foreach (Screen sc in Screen.AllScreens)
+                if (string.Equals(sc.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)) return sc;
+            return null;
+        }
+
+        bool IsFullyVisible(Point p)
+        {
+            Rectangle r = new Rectangle(p, new Size(DisplaySize, DisplaySize));
+            foreach (Screen sc in Screen.AllScreens)
+                if (sc.WorkingArea.Contains(r)) return true;
+            return false;
+        }
+
+        void MoveToScreen(Screen sc)
+        {
+            savedMonitor = sc.DeviceName;
+            Location = DefaultLocation(sc);
+            SaveSettings();
+        }
+
+        // 显示器插拔或分辨率变化后，如果窗口跑到了屏幕外面，就放回合适的显示器右下角
+        void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke((MethodInvoker)delegate
+            {
+                if (IsFullyVisible(Location)) return;
+                Screen sc = FindScreen(savedMonitor);
+                if (sc == null) sc = Screen.PrimaryScreen;
+                Location = DefaultLocation(sc);
+            });
         }
 
         void LoadSettings()
@@ -676,7 +769,8 @@ namespace Taku65KeyDisplayPlugin
                         else if (k == "idleAnimation") idleAnimation = v == "1";
                         else if (k == "topMost") topMost = v == "1";
                         else if (k == "animSpeed" && double.TryParse(v, System.Globalization.NumberStyles.Float,
-                                 System.Globalization.CultureInfo.InvariantCulture, out d) && d >= 0.25 && d <= 4) animSpeed = d;
+                                 System.Globalization.CultureInfo.InvariantCulture, out d) && d > 0) animSpeed = SnapSpeed(d);
+                        else if (k == "monitor" && v.Length > 0) savedMonitor = v;
                         else if (k == "x" && int.TryParse(v, out n)) x = n;
                         else if (k == "y" && int.TryParse(v, out n)) y = n;
                     }
@@ -684,13 +778,14 @@ namespace Taku65KeyDisplayPlugin
             }
             catch { }
 
-            Point pos = DefaultLocation(); // 默认右下角
-            if (x != int.MinValue && y != int.MinValue)
-            {
-                Rectangle saved = new Rectangle(x, y, DisplaySize, DisplaySize);
-                foreach (Screen sc in Screen.AllScreens)
-                    if (sc.WorkingArea.Contains(saved)) { pos = saved.Location; break; }
-            }
+            // 优先使用上次的精确位置；如果那个位置已经不在任何屏幕上
+            // （例如副屏被拔掉），就放到上次选择的显示器右下角，再不行就放主显示器右下角。
+            Point pos;
+            Point savedPos = new Point(x, y);
+            Screen monitor = FindScreen(savedMonitor);
+            if (x != int.MinValue && y != int.MinValue && IsFullyVisible(savedPos)) pos = savedPos;
+            else if (monitor != null) pos = DefaultLocation(monitor);
+            else pos = DefaultLocation();
             Location = pos;
         }
 
@@ -698,11 +793,14 @@ namespace Taku65KeyDisplayPlugin
         {
             try
             {
+                // 记录窗口当前所在的显示器（拖到别的屏幕也会自动更新）
+                savedMonitor = CurrentScreen().DeviceName;
                 File.WriteAllLines(settingsPath, new string[] {
                     "idleSeconds=" + idleSeconds,
                     "idleAnimation=" + (idleAnimation ? "1" : "0"),
                     "topMost=" + (topMost ? "1" : "0"),
                     "animSpeed=" + animSpeed.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "monitor=" + savedMonitor,
                     "x=" + Location.X,
                     "y=" + Location.Y
                 });
@@ -712,11 +810,129 @@ namespace Taku65KeyDisplayPlugin
 
         void Cleanup()
         {
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             SaveSettings();
             RemoveHook();
             StopAnimation();
             silentTimer.Stop();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
+        }
+    }
+
+    // 读取显示器的真实型号名称（例如 "H27P22S"），读不到时返回空，菜单里会显示"显示器"。
+    static class MonitorNames
+    {
+        const uint QDC_ONLY_ACTIVE_PATHS = 0x2;
+        const uint DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
+        const uint DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LUID { public uint LowPart; public int HighPart; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DISPLAYCONFIG_PATH_SOURCE_INFO
+        {
+            public LUID adapterId; public uint id; public uint modeInfoIdx; public uint statusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DISPLAYCONFIG_RATIONAL { public uint Numerator; public uint Denominator; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DISPLAYCONFIG_PATH_TARGET_INFO
+        {
+            public LUID adapterId; public uint id; public uint modeInfoIdx;
+            public uint outputTechnology; public uint rotation; public uint scaling;
+            public DISPLAYCONFIG_RATIONAL refreshRate;
+            public uint scanLineOrdering; public int targetAvailable; public uint statusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DISPLAYCONFIG_PATH_INFO
+        {
+            public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+            public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+            public uint flags;
+        }
+
+        // 64 字节；后面的联合体内容这里用不到，用 6 个 ulong 占位
+        [StructLayout(LayoutKind.Sequential)]
+        struct DISPLAYCONFIG_MODE_INFO
+        {
+            public uint infoType; public uint id; public LUID adapterId;
+            public ulong u0, u1, u2, u3, u4, u5;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DISPLAYCONFIG_DEVICE_INFO_HEADER
+        {
+            public uint type; public uint size; public LUID adapterId; public uint id;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DISPLAYCONFIG_TARGET_DEVICE_NAME
+        {
+            public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            public uint flags; public uint outputTechnology;
+            public ushort edidManufactureId; public ushort edidProductCodeId;
+            public uint connectorInstance;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string monitorFriendlyDeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DISPLAYCONFIG_SOURCE_DEVICE_NAME
+        {
+            public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string viewGdiDeviceName;
+        }
+
+        [DllImport("user32.dll")]
+        static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+        [DllImport("user32.dll")]
+        static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] DISPLAYCONFIG_PATH_INFO[] pathArray,
+            ref uint numModeInfoArrayElements, [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, IntPtr currentTopologyId);
+        [DllImport("user32.dll")]
+        static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME deviceName);
+        [DllImport("user32.dll")]
+        static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_SOURCE_DEVICE_NAME deviceName);
+
+        // 返回：GDI 设备名（\\.\DISPLAY1）-> 显示器型号
+        public static Dictionary<string, string> Get()
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                uint numPath, numMode;
+                if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out numPath, out numMode) != 0) return result;
+                var paths = new DISPLAYCONFIG_PATH_INFO[numPath];
+                var modes = new DISPLAYCONFIG_MODE_INFO[numMode];
+                if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPath, paths, ref numMode, modes, IntPtr.Zero) != 0) return result;
+
+                for (int i = 0; i < numPath; i++)
+                {
+                    var src = new DISPLAYCONFIG_SOURCE_DEVICE_NAME();
+                    src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                    src.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_SOURCE_DEVICE_NAME));
+                    src.header.adapterId = paths[i].sourceInfo.adapterId;
+                    src.header.id = paths[i].sourceInfo.id;
+                    if (DisplayConfigGetDeviceInfo(ref src) != 0) continue;
+
+                    var tgt = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                    tgt.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                    tgt.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_TARGET_DEVICE_NAME));
+                    tgt.header.adapterId = paths[i].targetInfo.adapterId;
+                    tgt.header.id = paths[i].targetInfo.id;
+                    if (DisplayConfigGetDeviceInfo(ref tgt) != 0) continue;
+
+                    string name = tgt.monitorFriendlyDeviceName;
+                    if (string.IsNullOrEmpty(name) && tgt.outputTechnology == 0x80000000) name = "内置屏幕"; // 笔记本自带屏
+                    if (!string.IsNullOrEmpty(src.viewGdiDeviceName) && !result.ContainsKey(src.viewGdiDeviceName))
+                        result[src.viewGdiDeviceName] = name;
+                }
+            }
+            catch { }
+            return result;
         }
     }
 }
