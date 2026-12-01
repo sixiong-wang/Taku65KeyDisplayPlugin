@@ -6,6 +6,8 @@ Taku65KeyDisplayPlugin 是一个轻量的 Windows 桌面小工具：你在任何
 
 适合用在直播、录屏、教学演示、键盘展示，或者单纯想让桌面多一点仪式感。
 
+我们在此感谢NAPE Taku 65的设计者及其团队：NAPE Studio和毛三（Bilibili[@NAPE-纳普工业](https://space.bilibili.com/328656378?)）。
+
 > 🍎 **macOS 用户**：请在 Releases 中下载 `Taku65KeyDisplayPlugin-macOS.zip`，使用说明见压缩包里的 README（仓库中的 `macos/` 文件夹）。
 
 <p align="center">
