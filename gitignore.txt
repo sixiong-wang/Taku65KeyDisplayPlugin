@@ -1,0 +1,18 @@
+# Build output
+*.exe
+*.pdb
+build.log
+
+# Local user settings
+settings.ini
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.vs/
+.vscode/
+
+# macOS build output
+macos/build/
+*.app
+.DS_Store
